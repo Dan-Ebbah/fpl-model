@@ -1,0 +1,33 @@
+# football-data.co.uk team name -> FPL short_name.
+# Explicit on purpose: an unknown name raises, so a promoted club can't silently lose its odds.
+Arsenal: ARS
+Aston Villa: AVL
+Bournemouth: BOU
+Brentford: BRE
+Brighton: BHA
+Burnley: BUR
+Chelsea: CHE
+Coventry: COV
+Crystal Palace: CRY
+Everton: EVE
+Fulham: FUL
+Hull: HUL
+Ipswich: IPS
+Leeds: LEE
+Leicester: LEI
+Liverpool: LIV
+Luton: LUT
+Man City: MCI
+Man United: MUN
+Middlesbrough: MID
+Newcastle: NEW
+Norwich: NOR
+Nott'm Forest: NFO
+Sheffield United: SHU
+Southampton: SOU
+Sunderland: SUN
+Tottenham: TOT
+Watford: WAT
+West Brom: WBA
+West Ham: WHU
+Wolves: WOL

@@ -11,3 +11,12 @@ data/me.json
 /infra/bootstrap/.terraform/
 data/weekly.log
 .claude/worktrees/
+
+# raw API payload cache (rebuildable)
+data/raw/
+
+# rebuildable datasets, caches and generated reports
+data/dataset/
+data/cache/
+data/backtest/
+reports/
