@@ -9,18 +9,29 @@ callers need next to the projections.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import os
 
 import pandas as pd
 
 from . import api, inseason, matchlog, priors, reference
+from .contract import Pipeline
 from .config import DEFAULT_PARAMS
 from .fixtures import build_fixture_slots, opponent_grid
 from .model_build import build_model
 from .ppts import compute_ppts
 from .style import DEFAULT_STYLE, TeamStyle, fixture_adjustments, team_style
+from .v2 import engine as v2_engine
 
 FIXTURE_COLS = ["event", "team_h", "team_a"]  # what the fixture grid needs from a fixtures table
+ENGINES = ("v2", "legacy")
+
+
+def current_engine() -> str:
+    """The projection model in use: FPL_ENGINE=legacy switches back to the workbook port."""
+    engine = os.environ.get("FPL_ENGINE", "v2")
+    if engine not in ENGINES:
+        raise SystemExit(f"FPL_ENGINE must be one of {ENGINES}, not {engine!r}")
+    return engine
 
 
 def live_players(boot: dict | None = None) -> pd.DataFrame:
@@ -35,17 +46,6 @@ def live_players(boot: dict | None = None) -> pd.DataFrame:
     # chance_of_playing_next_round is null when fully fit
     live["chance"] = live["chance_of_playing_next_round"].fillna(100) / 100
     return live.set_index("code")[["price", "chance", "status", "web_name"]]
-
-
-@dataclass
-class Pipeline:
-    """Projections plus the intermediate tables the explainer reads."""
-
-    ppts: pd.DataFrame
-    model: pd.DataFrame
-    team_form: pd.DataFrame | None = None  # None when the in-season layer is off
-    style: TeamStyle | None = None
-    boot: dict | None = None
 
 
 def base_model_from_bootstrap(boot: dict) -> pd.DataFrame:
@@ -130,9 +130,15 @@ def build_pipeline(
     refresh: bool = False, boot: dict | None = None, fixtures_raw: list[dict] | None = None,
     use_inseason: bool = True, layers: inseason.Layers | None = None, persist: bool = True,
     log: pd.DataFrame | None = None, base_model: pd.DataFrame | None = None,
-    gws: range = range(1, 39),
+    gws: range = range(1, 39), engine: str | None = None,
 ) -> Pipeline:
     """The full projection pipeline.
+
+    `engine` picks the model: "v2" (default, see fpl_model.v2) or "legacy"
+    (the workbook port below). FPL_ENGINE sets the default. Passing any of
+    the legacy-only knobs (`layers`, `use_inseason=False`, `log`,
+    `base_model`) selects the legacy engine, which is how the backtester's
+    legacy variants keep running unchanged.
 
     The last five arguments exist for the backtester. `layers` picks the
     adjustments and their constants (default: all on; `use_inseason=False` is
@@ -142,6 +148,9 @@ def build_pipeline(
     leak the future. `base_model` reuses build_model's output across variants
     of the same snapshot; `gws` limits the fixture grid.
     """
+    legacy_knobs = layers is not None or not use_inseason or log is not None or base_model is not None
+    if (engine or ("legacy" if legacy_knobs else current_engine())) == "v2":
+        return v2_engine.build(refresh=refresh, boot=boot, fixtures_raw=fixtures_raw, persist=persist, gws=gws)
     layers = layers or (inseason.ALL_LAYERS if use_inseason else inseason.PORT_ONLY)
     la_xg, la_xgc = reference.league_average_xg()
     team_strength = reference.load_team_strength()
@@ -200,6 +209,10 @@ def player_prices(refresh: bool, boot: dict | None = None) -> pd.Series:
     """
     if refresh:
         live = live_players(boot)
+        return live.loc[live["status"] != "u", "price"]
+    if current_engine() == "v2":
+        # offline v2 projects from the newest stored snapshot, so its prices come from there too
+        live = live_players(boot or v2_engine.latest_snapshot()[0])
         return live.loc[live["status"] != "u", "price"]
     ref = reference.load("API")
     codes = pd.to_numeric(ref["code"], errors="coerce")
