@@ -140,7 +140,8 @@ def cmd_advise(args: argparse.Namespace) -> None:
 def cmd_form(args: argparse.Namespace) -> None:
     pipe = build_pipeline(refresh=True)
     f = pipe.team_form.sort_values("att_mult", ascending=False)
-    print("Team form this season vs what pre-season strength predicted for the fixtures played.")
+    print("Team form this season vs what the fixtures played would give an average side"
+          + (" (pre-season strength, legacy engine)." if pipe.style is not None or pipe.projection is None else "."))
     print("raw = actual/expected; mult = what the model applies after shrinking toward 1.0.")
     print("Defence columns are goals conceded: below 1 is good.\n")
     cols = ["games", "xg", "exp_xg", "att_raw", "att_mult", "xgc", "exp_xgc", "def_raw", "def_mult"]

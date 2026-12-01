@@ -4,7 +4,40 @@ Python port of the Excel FPL expected-points model (MODEL.xlsx from the video),
 on its way to a full predict-then-optimize pipeline: per-gameweek expected
 points → planning-window aggregation → squad optimization.
 
-## Status
+## The v2 model (default since PR "model v2")
+
+`fpl_model.v2` is the projection every command uses unless `FPL_ENGINE=legacy`
+is set. It is built from raw match data, and each piece earned its place in
+walk-forward backtests:
+
+- **Team strength:** a ridge Poisson GLM on team-match xG (recent matches
+  weigh more), blended on the log scale with each side's expected goals backed
+  out of bookmaker odds (football-data.co.uk, pre-match prices). The blend
+  weight is fitted on earlier weeks only; it settled near 0.7 on the market.
+- **Player threat:** the share of team xG and xA while he is on the pitch,
+  shrunk toward his position.
+- **Minutes:** logistic models for P(start) and P(sub appearance) from recent
+  starts and minutes, plus per-fixture availability parsed from the injury news.
+- **Scoring:** the FPL rules applied exactly (clean sheets from e^−λ,
+  goals-conceded deductions as E[⌊X/2⌋], saves as ⌊S/3⌋, defensive contributions).
+- **Decisions** (`fpl advise`): single moves, pairs and MILP options are
+  simulated against rolling (10k draws, common random numbers). A hit is taken
+  only if it beats the best hit-free option in 70% of draws. Near-ties go to
+  the lower-owned option or captain. Bench boost and triple captain are played
+  in their peak week.
+
+Held out on GW10-12, over 5,319 archived elite squad-gameweeks, v2's line-up
+and captain calls left 12.2 points per squad-gameweek on the table against the
+best picks in hindsight. The workbook port with all its layers left 17.1
+(difference −4.9, 90% interval over gameweeks −7.2 to −2.6). `fpl backtest`
+prints the current numbers, and `scripts/check_v2_gates.py` re-runs the
+acceptance checks.
+
+Tried and left out because they did not beat the simpler model out of sample:
+Opta style match-ups (notebooks/gw13_style_check) and a walk-forward λ
+calibration.
+
+## Status (the workbook port, now the `legacy` engine)
 
 - **Ported and parity-verified against the workbook** (pre-season 2026-27 snapshot):
   - `fpl_model.ppts` — the PPts engine: expected points per player per gameweek
@@ -139,16 +172,20 @@ uv sync
 uv run pytest                      # parity suite
 uv run fpl web                     # browser UI: solve squads, rank players
 uv run fpl squad --to-gw 8 --refresh   # same from the terminal
+uv run --extra report fpl advise   # this week's decision + executed evidence notebook under reports/
+uv run fpl advise --ft 1 --no-report   # override the free-transfer count; print only
 uv run fpl team --entry 1234567    # YOUR team: transfers, XI, captain (id remembered)
 uv run fpl web                     # then open http://127.0.0.1:8765/#sandbox — what-if squad sandbox
 uv run fpl team --max-transfers 1 --to-gw 12
 uv run fpl form                    # team form multipliers the model is applying
 uv run fpl style --team NEW        # home/away tilt, which positions the chances go through
 uv run fpl scorers --gw 5          # anytime goalscorer / assist probabilities
-uv run fpl backtest                # replay past deadlines, score each model layer (~1 min)
+uv run fpl backtest                # replay past deadlines: v2 vs the port vs baselines, incl. decision regret (~4 min)
+uv run python scripts/check_v2_gates.py   # PR1 acceptance checks (port fidelity, odds blend, extremes)
+FPL_ENGINE=legacy uv run fpl team  # the workbook port, as before
 uv run python -m fpl_model.api     # snapshot today's FPL API data
 uv run fpl archive                 # weekly: archive elite managers' seasons
-scripts/weekly.sh [step...]        # the Tuesday job by hand: snapshot, archive, backtest, backup
+scripts/weekly.sh [step...]        # the Tuesday job by hand: snapshot, dataset, odds, archive, backtest, backup
 ```
 
 `fpl web` (src/fpl_model/web.py + web.html) serves a local single-page UI on

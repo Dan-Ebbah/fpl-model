@@ -141,7 +141,7 @@ def print_backtest(table: pd.DataFrame, ev: pd.DataFrame, n_boot: int, regret: p
     for name, r in ev.iterrows():
         if pd.isna(r.get("mae_lo")):
             continue
-        print(f"  {name:8s}" + "  ".join(f"{k} [{r[k + '_lo']:+.3f}, {r[k + '_hi']:+.3f}]" for k in ["mae", "rank", "top10", "start_brier"]))
+        print(f"  {name:11s}" + "  ".join(f"{k} [{r[k + '_lo']:+.3f}, {r[k + '_hi']:+.3f}]" for k in ["mae", "rank", "top10", "start_brier"]))
     print()
     for line in bt.verdicts(ev, reference_variant=ref):
         print(line)

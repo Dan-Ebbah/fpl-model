@@ -238,10 +238,8 @@ def load_player_matches(season: str, boot: dict, pgw: pd.DataFrame | None = None
     out["opp"] = np.where(out["was_home"], out["team_a"], out["team_h"])
     out["code"] = out["element"].map(code_of)
     out["etype"] = out["element"].map(etype_of)
-    missing = out["code"].isna()
-    if missing.any():  # a player the bootstrap has never heard of: drop rather than invent an id
-        print(f"  ({int(missing.sum())} player-match rows have no code in this bootstrap; dropped)")
-        out = out[~missing]
+    # a player this bootstrap has never heard of (an older snapshot, a later signing): drop, never invent an id
+    out = out[out["code"].notna()]
     out["code"] = out["code"].astype(int)
     out["etype"] = out["etype"].astype(int)
     for c in MATCH_COLS:
