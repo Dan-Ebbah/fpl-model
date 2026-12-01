@@ -634,6 +634,13 @@ dependencies = [
     { name = "requests" },
 ]
 
+[package.optional-dependencies]
+report = [
+    { name = "ipykernel" },
+    { name = "nbconvert" },
+    { name = "nbformat" },
+]
+
 [package.dev-dependencies]
 dev = [
     { name = "openpyxl" },
@@ -649,12 +656,16 @@ notebooks = [
 
 [package.metadata]
 requires-dist = [
+    { name = "ipykernel", marker = "extra == 'report'", specifier = ">=7.4.0" },
+    { name = "nbconvert", marker = "extra == 'report'", specifier = ">=7.17.2" },
+    { name = "nbformat", marker = "extra == 'report'", specifier = ">=5.11.1" },
     { name = "pandas", specifier = ">=2.2" },
     { name = "pulp", specifier = ">=2.9" },
     { name = "pyarrow", specifier = ">=17" },
     { name = "pyyaml", specifier = ">=6.0" },
     { name = "requests", specifier = ">=2.32" },
 ]
+provides-extras = ["report"]
 
 [package.metadata.requires-dev]
 dev = [

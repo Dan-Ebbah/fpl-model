@@ -11,6 +11,14 @@ dependencies = [
     "pyyaml>=6.0",
 ]
 
+[project.optional-dependencies]
+# `fpl advise` renders its evidence notebook with these; without them it prints the decision only
+report = [
+    "ipykernel>=7.4.0",
+    "nbconvert>=7.17.2",
+    "nbformat>=5.11.1",
+]
+
 [project.scripts]
 fpl = "fpl_model.cli:main"
 

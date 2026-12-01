@@ -11,6 +11,7 @@ ranked table. Examples:
     uv run fpl ppts --player Haaland            # per-gameweek breakdown
     uv run fpl squad --to-gw 8 --refresh        # optimal 15 with live prices/news
     uv run fpl squad --lock Haaland --exclude Salah
+    uv run fpl advise                           # this week's decision + evidence report (v2)
     uv run fpl team --entry 1234567             # YOUR team: transfers, XI, captain
     uv run fpl team --to-gw 12 --max-transfers 1  # (entry id is remembered)
     uv run fpl team --wildcard                  # rebuild the 15 from your bank + sales
@@ -27,7 +28,7 @@ import argparse
 
 import pandas as pd
 
-from . import api, archive, backtest, explain, reference, report, team as team_mod, web
+from . import advise, api, archive, backtest, explain, reference, report, team as team_mod, web
 from .optimizer import optimize_squad, select_pool
 from .pipeline import build_pipeline, build_ppts, player_prices, resolve_codes
 from .plan import plan_transfers
@@ -124,6 +125,16 @@ def cmd_team(args: argparse.Namespace) -> None:
     )
     explain.explain_plan(plan, pipe, prices, ft_value=args.ft_value)
     report.print_plan(plan)
+
+
+def cmd_advise(args: argparse.Namespace) -> None:
+    res = advise.run(entry=args.entry, horizon=args.horizon, sims=args.sims, seed=args.seed,
+                     report=not args.no_report, free_transfers=args.ft, bank=args.bank)
+    print(res.text)
+    if res.bundle is not None:
+        print(f"\nevidence bundle: {res.bundle / 'bundle'}")
+        print(f"report: {res.report}" if res.report else
+              "report skipped: install the report extra (`uv sync --extra report`) to render the notebook")
 
 
 def cmd_form(args: argparse.Namespace) -> None:
@@ -252,6 +263,18 @@ def _add_team_parser(sub) -> None:
     pt.set_defaults(func=cmd_team)
 
 
+def _add_advise_parser(sub) -> None:
+    pa = sub.add_parser("advise", help="this week's decision from the v2 model, with an evidence report")
+    pa.add_argument("--entry", type=int, help="your FPL entry id (remembered in data/me.json)")
+    pa.add_argument("--horizon", type=int, default=6, help="gameweeks a transfer's gain is measured over")
+    pa.add_argument("--sims", type=int, default=10_000, help="Monte Carlo draws per option")
+    pa.add_argument("--seed", type=int, help="random seed (default: fixed per gameweek)")
+    pa.add_argument("--ft", type=int, help="override the free-transfer count")
+    pa.add_argument("--bank", type=float, help="override the bank (£m)")
+    pa.add_argument("--no-report", action="store_true", help="print the decision only; write no bundle/notebook")
+    pa.set_defaults(func=cmd_advise)
+
+
 def _add_scorers_parser(sub) -> None:
     psc = sub.add_parser("scorers", help="anytime goalscorer / assist probabilities for a gameweek")
     psc.add_argument("--gw", type=int, help="gameweek (default: the next one)")
@@ -303,6 +326,7 @@ def main() -> None:
     _add_predict_parser(sub, common)
     _add_ppts_parser(sub, common)
     _add_squad_parser(sub, common)
+    _add_advise_parser(sub)
     _add_team_parser(sub)
     _add_scorers_parser(sub)
     _add_style_parser(sub)
