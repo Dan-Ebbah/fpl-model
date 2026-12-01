@@ -16,7 +16,7 @@ from pathlib import Path
 import pandas as pd
 
 from . import api, explain, team as team_mod
-from .backtest import RESULTS_PATH
+from .backtest import BENCHMARK_VARIANT, LIVE_VARIANT, RESULTS_PATH
 from .optimizer import captains_by_gw, formation, optimize_squad, select_pool
 from .pipeline import Pipeline, build_pipeline, player_prices, resolve_codes
 from .plan import plan_transfers
@@ -438,8 +438,10 @@ def track_record(ppts: pd.DataFrame | None = None, path: Path | None = None) -> 
 
     Read from the backtester's table (`fpl backtest`), so every row was built
     from the last snapshot stored *before* that gameweek's deadline — no
-    hindsight. `xp` is the live path (every in-season layer on), `xp_port` the
-    bare pre-season port. Empty dict when no backtest has been run.
+    hindsight. `xp` is the live model (backtest.LIVE_VARIANT, v2), `xp_port`
+    the benchmark (backtest.BENCHMARK_VARIANT, the workbook port); tables
+    written before v2 fall back to "all" / "port". Empty dict when no
+    backtest has been run.
     """
 
     path = path or RESULTS_PATH
@@ -448,8 +450,11 @@ def track_record(ppts: pd.DataFrame | None = None, path: Path | None = None) -> 
     t = pd.read_parquet(path)
     if t.empty:
         return {}
-    live = t[t["variant"] == "all"].set_index(["Code", "gw"])
-    port = t[t["variant"] == "port"].set_index(["Code", "gw"])["xp"]
+    # a table written before v2 existed: the live path was "all", benchmarked on "port"
+    live_name, bench_name = ((LIVE_VARIANT, BENCHMARK_VARIANT) if (t["variant"] == LIVE_VARIANT).any()
+                             else ("all", "port"))
+    live = t[t["variant"] == live_name].set_index(["Code", "gw"])
+    port = t[t["variant"] == bench_name].set_index(["Code", "gw"])["xp"]
     vs: dict[tuple[int, int], str] = {}
     if ppts is not None:
         past = ppts[(ppts["gw"] <= int(t["gw"].max())) & has_fixture(ppts["VS"])]

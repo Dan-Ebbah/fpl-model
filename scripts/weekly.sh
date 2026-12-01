@@ -14,11 +14,17 @@
 #             dated series the backtester replays from (a gameweek with no
 #             snapshot before its deadline can never be scored) and the raw
 #             material for the in-season data layer
+#   dataset   re-download the season's per-match player data
+#             (data/dataset/<season>/) that the v2 model and its backtest read
+#   odds      cache football-data.co.uk's upcoming-fixture odds for the day:
+#             the only point-in-time record of the prices we had at a deadline
 #   archive   elite-manager picks/transfers/chips for the week (the API
 #             deletes them at the season rollover)
 #   backtest  replay every finished gameweek from its pre-deadline snapshot
-#             and score each model layer; refreshes data/snapshots/backtest.parquet,
-#             which feeds the track-record tables in the web UI
+#             and score each model (v2, the workbook port's layers, baselines),
+#             including decision regret on the archived elite squads; refreshes
+#             data/snapshots/backtest.parquet (web UI track record, advise's
+#             simulation spread) and data/backtest/decisions.parquet
 #   backup    commit and push the archive repo (data/archive) to GitHub
 set -uo pipefail
 
@@ -35,6 +41,8 @@ cd "$ROOT"
 export PYTHONUNBUFFERED=1
 
 step_snapshot() { "$UV" run python -m fpl_model.api; }
+step_dataset()  { "$UV" run python scripts/build_dataset.py; }
+step_odds()     { "$UV" run python -c "from fpl_model.sources import footballdata as f; print(len(f.fetch_upcoming(refresh=True)), 'upcoming PL fixtures with odds')"; }
 step_archive()  { "$UV" run fpl archive; }
 step_backtest() { "$UV" run fpl backtest; }
 step_backup() {
@@ -48,7 +56,7 @@ step_backup() {
   fi
 }
 
-ALL=(snapshot archive backtest backup)
+ALL=(snapshot dataset odds archive backtest backup)
 STEPS=("$@")
 (( ${#STEPS[@]} )) || STEPS=("${ALL[@]}")
 
