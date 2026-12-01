@@ -25,6 +25,8 @@ from __future__ import annotations
 
 import argparse
 
+import pandas as pd
+
 from . import api, archive, backtest, explain, reference, report, team as team_mod, web
 from .optimizer import optimize_squad, select_pool
 from .pipeline import build_pipeline, build_ppts, player_prices, resolve_codes
@@ -157,6 +159,10 @@ def cmd_style(args: argparse.Namespace) -> None:
         report.print_style(pipe, args.team.upper())
         return
     st = pipe.style
+    if st is None:
+        print("The v2 model has no style layer: style match-ups did not predict team xG out of sample")
+        print("(notebooks/gw13_style_check). Bookmaker odds carry that information instead; see `fpl form`.")
+        return
     a = st.attack["xg_share_raw"].unstack()[list(OUTFIELD)].add_prefix("xG% ")
     c = st.concede["xg_share_raw"].unstack()[list(OUTFIELD)].add_prefix("conc% ")
     out = st.venue[["att_tilt_raw", "att_home", "def_tilt_raw", "def_home"]].join(a).join(c)
@@ -170,7 +176,9 @@ def cmd_backtest(args: argparse.Namespace) -> None:
     report.print_skipped_gameweeks(skipped)
     if table.empty:
         raise SystemExit("nothing to score yet")
-    report.print_backtest(table, ev, n_boot=args.boot)
+    regret = backtest.regret_summary(pd.read_parquet(backtest.DECISIONS_PATH), n_boot=args.boot) \
+        if backtest.DECISIONS_PATH.exists() else None
+    report.print_backtest(table, ev, n_boot=args.boot, regret=regret)
 
 
 def cmd_archive(args: argparse.Namespace) -> None:

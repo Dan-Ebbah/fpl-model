@@ -121,10 +121,13 @@ def _rate_line(row: pd.Series) -> str | None:
         return None
     bits = []
     for tag, label in [("xG90", "xG"), ("xA90", "xA")]:
-        if max(row[f"{tag} prior"], row[f"{tag} season"], row[f"{tag} used"]) < RATE_FLOOR:
+        prior = row[f"{tag} prior"]
+        if max(0.0 if pd.isna(prior) else prior, row[f"{tag} season"], row[f"{tag} used"]) < RATE_FLOOR:
             continue
+        # the v2 model has no last-season figure (NaN), so that clause is dropped
+        last = "" if pd.isna(prior) else f"{prior:.2f} last season ({row['LF G+A Mins']:.0f} mins), "
         bits.append(
-            f"{label}/90 {row[f'{tag} prior']:.2f} last season ({row['LF G+A Mins']:.0f} mins), "
+            f"{label}/90 {last}"
             f"{row[f'{tag} season']:.2f} this season ({row['Season Mins']:.0f} mins), "
             f"position norm {row[f'{tag} group']:.2f} -> model uses {row[f'{tag} used']:.2f}"
         )
@@ -163,7 +166,8 @@ def _minutes_lines(row: pd.Series, start_pct: float, model: pd.DataFrame, boot: 
         my_role, his_role = ROLE_FAMILY.get(row["POS2"]), ROLE_FAMILY.get(pos2.get(rival.code))
         if my_role and his_role and my_role != his_role:
             continue
-        out.append(f"Rotation risk: {rival.web_name} ({ps_starts[rival.code]:.0f} starts last season) is out — \"{rival.news}\". His return competes for this spot.")
+        label = model.attrs.get("starts_label", "last season")
+        out.append(f"Rotation risk: {rival.web_name} ({ps_starts[rival.code]:.0f} starts {label}) is out — \"{rival.news}\". His return competes for this spot.")
     duties = [
         label for col, label in [
             ("penalties_order", "penalties"), ("direct_freekicks_order", "direct free kicks"),

@@ -123,9 +123,10 @@ def print_skipped_gameweeks(skipped: dict[int, str]) -> None:
         print(f"  ! GW{gw} skipped: {why}")
 
 
-def print_backtest(table: pd.DataFrame, ev: pd.DataFrame, n_boot: int) -> None:
-    """`fpl backtest`: what was replayed, each layer's scores with bootstrap
-    intervals against the bare port, the verdicts, and start-chance calibration."""
+def print_backtest(table: pd.DataFrame, ev: pd.DataFrame, n_boot: int, regret: pd.DataFrame | None = None) -> None:
+    """`fpl backtest`: what was replayed, each variant's scores with bootstrap
+    intervals against the reference, decision regret, the verdicts, and
+    start-chance calibration."""
     used = table.drop_duplicates("gw").sort_values("gw")
     print("Replayed " + ", ".join(f"GW{r.gw} (snapshot {r.snapshot})" for r in used.itertuples())
           + f" — {int(ev['n'].iloc[0])} player-gameweeks in the relevant pool.")
@@ -135,20 +136,27 @@ def print_backtest(table: pd.DataFrame, ev: pd.DataFrame, n_boot: int) -> None:
     print("\nmae/brier: lower is better. rank (Spearman within position) and top10 (actual points of the")
     print("ten best-projected per position) are what matter for picking a team: higher is better.\n")
 
-    print(f"Difference from 'port', 90% paired-bootstrap interval ({n_boot} draws):")
+    ref = next((v for v, r in ev.iterrows() if pd.isna(r.get("mae_lo"))), "port")
+    print(f"Difference from '{ref}', 90% paired-bootstrap interval over gameweeks ({n_boot} draws):")
     for name, r in ev.iterrows():
         if pd.isna(r.get("mae_lo")):
             continue
         print(f"  {name:8s}" + "  ".join(f"{k} [{r[k + '_lo']:+.3f}, {r[k + '_hi']:+.3f}]" for k in ["mae", "rank", "top10", "start_brier"]))
     print()
-    for line in bt.verdicts(ev):
+    for line in bt.verdicts(ev, reference_variant=ref):
         print(line)
     n_gw = int(ev["gws"].iloc[0])
     if n_gw < 8:
-        print(f"\n{n_gw} gameweeks: treat this as a smoke test of the harness, not a ranking of the layers. "
-              "The intervals resample players, not weeks, so they understate the real uncertainty.")
+        print(f"\n{n_gw} gameweeks: treat this as a smoke test of the harness, not a ranking of the variants.")
+    if regret is not None and not regret.empty:
+        print("\nDecision regret on the archived elite squads (points per squad-gameweek; lower is better).")
+        print("Each variant picks XI, captain and vice from its projections; auto-subs and the vice apply;")
+        print("regret = best XI + captain in hindsight minus what the call scored.")
+        cols = [c for c in ["gws", "squads", "realised", "xi_regret", "cap_regret", "xi_regret_diff",
+                            "xi_regret_lo", "xi_regret_hi"] if c in regret.columns]
+        print(regret[cols].to_string(float_format=_2DP))
 
-    for variant in ["port", "all"]:
+    for variant in [v for v in ["port", "all", bt.LIVE_VARIANT] if (table["variant"] == v).any()]:
         print(f"\nStart-chance calibration, '{variant}' (predicted vs how often they started):")
         print(bt.calibration(table, variant).to_string(float_format=_2DP))
     print(f"\nPer-player table saved to {bt.RESULTS_PATH}")

@@ -32,12 +32,22 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from . import api, matchlog, reference
+from . import api, matchlog, paths, reference, regret
 from .inseason import PORT_ONLY, Layers
 from .pipeline import base_model_from_bootstrap, build_pipeline
 from .rules import GAMEWEEKS
+from .sources import footballdata, season
+from .v2.adapter import player_meta
+from .v2.engine import players_frame
+from .v2.params import V2Params
+from .v2.project import project
 
 RESULTS_PATH = api.SNAPSHOT_DIR / "backtest.parquet"
+DECISIONS_PATH = paths.DATA_DIR / "backtest" / "decisions.parquet"
+LIVE_VARIANT = "v2"          # what `fpl web`'s track record shows as the model
+BENCHMARK_VARIANT = "all"    # the workbook port with every in-season layer: the model v2 replaces
+BASELINES = ("naive", "season_avg", "form4")  # no-model reference points, kept out of the relevant pool
+V2_MIN_GW = 4                # v2 needs three gameweeks of matches to fit team strength
 UNAVAILABLE = "u"  # bootstrap status of a player who has left the game
 DEFAULT_N_BOOT = 300  # bootstrap resamples behind each interval
 INTERVAL_QUANTILES = (0.05, 0.95)  # a 90% interval
@@ -53,6 +63,20 @@ VARIANTS: dict[str, Layers] = {
     "+style": replace(_BASE, style=True),
     "all": replace(_BASE, form=True, rates=True, starts=True, style=True),
 }
+
+
+@dataclass(frozen=True)
+class V2Variant:
+    """A v2 configuration to replay (the legacy variants are inseason.Layers)."""
+
+    params: V2Params = V2Params()
+
+
+V2_VARIANTS: dict[str, V2Variant] = {
+    "v2": V2Variant(),
+    "v2-noodds": V2Variant(V2Params(use_odds=False)),
+}
+
 # a player counts as "relevant" to a gameweek if any variant projected at
 # least this, or he played: keeps the 300 never-play squad fillers from
 # flattering every metric with easy zeros
@@ -124,8 +148,65 @@ def _score_variant(
     return pred
 
 
+@dataclass
+class V2Context:
+    """What every v2 replay shares: the season's match rows and the bookmaker λ.
+
+    The match rows are the whole season; each replay cuts them to the
+    gameweeks before the one it predicts. Odds are the pre-match (non-closing)
+    prices, which were public before each deadline.
+    """
+
+    season: str
+    pgw: pd.DataFrame
+    fixtures: pd.DataFrame
+    market: pd.DataFrame | None
+
+    @classmethod
+    def load(cls, boot: dict) -> V2Context | None:
+        label = season.season_label(boot)
+        d = season.dataset_dir(label)
+        if not (d / "player_gameweeks.parquet").exists():
+            return None
+        pgw, fx = pd.read_parquet(d / "player_gameweeks.parquet"), pd.read_parquet(d / "fixtures.parquet")
+        market = None
+        try:
+            odds = footballdata.fetch_season(label)
+            f = fx.assign(kickoff=pd.to_datetime(fx["kickoff_time"], utc=True))
+            short_to_id = {t["short_name"]: t["id"] for t in boot["teams"]}
+            market = footballdata.lambdas_by_fixture(footballdata.attach(odds, f, short_to_id))
+        except Exception as e:  # noqa: BLE001 - without odds the odds variants run as the GLM alone
+            print(f"(backtest: odds unavailable, {type(e).__name__}: {e})")
+        return cls(label, pgw, fx, market)
+
+
+def _score_v2(snap: Snapshot, gw: int, variant: V2Variant, ctx: V2Context, act: pd.DataFrame,
+              live: pd.DataFrame) -> pd.DataFrame:
+    """One v2 projection for `gw` from what was known at `snap`, joined to the actuals."""
+    hist = season.load_player_matches(ctx.season, snap.boot, ctx.pgw, ctx.fixtures)
+    hist = hist[hist["gameweek"] < gw]
+    fx = pd.DataFrame(snap.fixtures)
+    fx = fx[fx["event"] == gw]
+    proj = project(hist, fx, players_frame(snap.boot), variant.params,
+                   teams=sorted(t["id"] for t in snap.boot["teams"]),
+                   market=ctx.market if variant.params.use_odds else None,
+                   asof=pd.Timestamp(snap.date, tz="UTC"), first_gw=gw)
+    r = proj.rows[proj.rows["gw"] == gw].copy()
+    on_pitch = r["mins"] / 90 * r["avail"]
+    r["start_pct"] = r["p_start"] * r["avail"]
+    r["exp_goals"], r["exp_assists"] = r["sh_xg"] * r["lam_for"] * on_pitch, r["sh_xa"] * r["lam_for"] * on_pitch
+    pred = r.groupby("code").agg(xp=("xp", "sum"), start_pct=("start_pct", "mean"),
+                                 exp_goals=("exp_goals", "sum"), exp_assists=("exp_assists", "sum"))
+    pred = player_meta(snap.boot).set_index("Code")[["FPL_Name", "TEAM", "POS"]].join(pred, how="inner")
+    pred.index.name = "Code"
+    pred = pred[pred.index.map(live["status"]).fillna(UNAVAILABLE) != UNAVAILABLE]
+    pred = pred.join(act, how="left").fillna({"points": 0, "minutes": 0, "started": 0, "goals": 0, "assists": 0})
+    pred["price"] = pred.index.map(live["now_cost"]) / 10
+    return pred
+
+
 def replay(
-    snapshots: list[Snapshot], log: pd.DataFrame, variants: dict[str, Layers] | None = None,
+    snapshots: list[Snapshot], log: pd.DataFrame, variants: dict[str, Layers | V2Variant] | None = None,
     gws: list[int] | None = None, finished: set[int] | None = None,
 ) -> tuple[pd.DataFrame, dict[int, str]]:
     """Long table (variant, gw, Code, ...) plus {gw: why it was skipped}.
@@ -134,6 +215,7 @@ def replay(
     scored); defaults to the newest snapshot's view.
     """
     variants = variants or VARIANTS
+    v2ctx = V2Context.load(snapshots[-1].boot) if any(isinstance(v, V2Variant) for v in variants.values()) else None
     rounds = sorted({int(r) for r in log["round"].unique()})
     done = finished if finished is not None else (
         {int(e["id"]) for e in snapshots[-1].boot["events"] if e.get("finished")} if snapshots else set()
@@ -151,9 +233,14 @@ def replay(
         act = actuals(log, gw)
         live = pd.DataFrame(snap.boot["elements"]).set_index("code")
         # build_model doesn't depend on the layers: once per snapshot, not per variant
-        base_model = base_model_from_bootstrap(snap.boot)
-        for name, layers in variants.items():
-            pred = _score_variant(snap, gw, layers, past, act, live, base_model)
+        base_model = base_model_from_bootstrap(snap.boot) if any(isinstance(v, Layers) for v in variants.values()) else None
+        for name, var in variants.items():
+            if isinstance(var, V2Variant):
+                if v2ctx is None or gw < V2_MIN_GW:
+                    continue
+                pred = _score_v2(snap, gw, var, v2ctx, act, live)
+            else:
+                pred = _score_variant(snap, gw, var, past, act, live, base_model)
             rows.append(pred.reset_index().assign(variant=name, gw=gw, snapshot=snap.date))
     table = pd.concat(rows, ignore_index=True) if rows else pd.DataFrame()
     return table, skipped
@@ -176,12 +263,34 @@ def add_naive_baseline(table: pd.DataFrame) -> pd.DataFrame:
     return pd.concat([table, base], ignore_index=True)
 
 
+def add_form_baselines(table: pd.DataFrame, log: pd.DataFrame) -> pd.DataFrame:
+    """'season_avg' (points per match so far) and 'form4' (mean of the last four
+    matches): the two no-model baselines the v2 notebooks were scored against."""
+    if table.empty:
+        return table
+    base = table[table["variant"] == table["variant"].iloc[0]]
+    out = [table]
+    for name in ("season_avg", "form4"):
+        frames = []
+        for gw, b in base.groupby("gw"):
+            past = log[log["round"] < gw].sort_values("round")
+            per = past.groupby(["code", "round"])["points"].sum().reset_index()
+            val = (per.groupby("code")["points"].mean() if name == "season_avg"
+                   else per.groupby("code").tail(4).groupby("code")["points"].mean())
+            frames.append(b.assign(variant=name, xp=b["Code"].map(val).fillna(0.0).values))
+        if frames:
+            f = pd.concat(frames, ignore_index=True)
+            f[["start_pct", "exp_goals", "exp_assists"]] = np.nan
+            out.append(f)
+    return pd.concat(out, ignore_index=True)
+
+
 def _relevant(table: pd.DataFrame) -> pd.DataFrame:
     """Flag the pool the points metrics are scored on. Selecting on "he
     played" is fine for comparing projections of points, but it would rig any
     probability metric (a 0% start chance only enters the pool when it was
     wrong), so those are scored on everyone — see score()."""
-    model_rows = table[table["variant"] != "naive"]
+    model_rows = table[~table["variant"].isin(BASELINES)]
     best = model_rows.groupby(["gw", "Code"])["xp"].max()
     played = model_rows.groupby(["gw", "Code"])["minutes"].max() > 0
     keep = (best >= RELEVANT_XP) | played
@@ -225,20 +334,31 @@ LOWER_BETTER = {"mae", "start_brier", "goal_brier", "assist_brier"}
 
 
 def evaluate(
-    table: pd.DataFrame, reference_variant: str = "port", n_boot: int = DEFAULT_N_BOOT, seed: int = 0
+    table: pd.DataFrame, reference_variant: str = "port", n_boot: int = DEFAULT_N_BOOT, seed: int = 0,
+    resample: str = "player",
 ) -> pd.DataFrame:
     """Metrics per variant plus a paired bootstrap interval on the difference
     from `reference_variant`. Resampling is over players within each gameweek,
     the same draw for every variant — the pairing is what gives a handful of
     gameweeks any power at all. (It does not capture week-to-week variation:
     with few gameweeks the intervals are, if anything, too narrow.)
+
+    resample="gw" draws whole gameweeks instead: wider, and the honest choice
+    once there are enough weeks to resample. Only gameweeks every variant
+    scored are compared (v2 starts at V2_MIN_GW).
     """
+    common = set.intersection(*[set(g["gw"]) for _, g in table.groupby("variant")])
+    table = table[table["gw"].isin(common)]
     d = _relevant(table)
     wide = {v: g.set_index(["gw", "Code"]).sort_index() for v, g in d.groupby("variant")}
     ref = wide[reference_variant]
     rng = np.random.default_rng(seed)
     pos_by_gw = {gw: np.flatnonzero(ref.index.get_level_values("gw") == gw) for gw in ref.index.unique("gw")}
-    draws = [np.concatenate([rng.choice(ix, len(ix)) for ix in pos_by_gw.values()]) for _ in range(n_boot)]
+    if resample == "gw":
+        weeks = list(pos_by_gw.values())
+        draws = [np.concatenate([weeks[i] for i in rng.integers(0, len(weeks), len(weeks))]) for _ in range(n_boot)]
+    else:
+        draws = [np.concatenate([rng.choice(ix, len(ix)) for ix in pos_by_gw.values()]) for _ in range(n_boot)]
 
     out = []
     for name, w in wide.items():
@@ -291,8 +411,35 @@ def verdicts(ev: pd.DataFrame, reference_variant: str = "port") -> list[str]:
     return out
 
 
+def regret_summary(decisions: pd.DataFrame, reference_variant: str = BENCHMARK_VARIANT,
+                   n_boot: int = DEFAULT_N_BOOT, seed: int = 0) -> pd.DataFrame:
+    """Mean regret per variant (points per squad-gameweek) with a 90% interval
+    on the difference from `reference_variant`, resampling whole gameweeks."""
+    if decisions.empty:
+        return pd.DataFrame()
+    per_gw = decisions.groupby(["variant", "gw"])[["xi_regret", "cap_regret", "realised"]].mean()
+    rng = np.random.default_rng(seed)
+    gws = sorted(decisions["gw"].unique())
+    out = []
+    for v, g in per_gw.groupby(level="variant"):
+        g = g.droplevel("variant").reindex(gws)
+        row = {"variant": v, "gws": int(g["xi_regret"].notna().sum()), "squads": int((decisions["variant"] == v).sum()),
+               **g.mean().to_dict()}
+        if v != reference_variant and reference_variant in per_gw.index.get_level_values("variant"):
+            ref = per_gw.loc[reference_variant].reindex(gws)
+            diff = (g - ref)[["xi_regret", "cap_regret"]].dropna()
+            if len(diff):
+                boots = np.array([diff.iloc[rng.integers(0, len(diff), len(diff))].mean().values for _ in range(n_boot)])
+                for j, k in enumerate(["xi_regret", "cap_regret"]):
+                    row[f"{k}_diff"] = float(diff[k].mean())
+                    row[f"{k}_lo"], row[f"{k}_hi"] = np.quantile(boots[:, j], list(INTERVAL_QUANTILES))
+        out.append(row)
+    return pd.DataFrame(out).set_index("variant").sort_values("xi_regret")
+
+
 def run(
-    variants: dict[str, Layers] | None = None, gws: list[int] | None = None, n_boot: int = DEFAULT_N_BOOT,
+    variants: dict[str, Layers | V2Variant] | None = None, gws: list[int] | None = None,
+    n_boot: int = DEFAULT_N_BOOT,
 ) -> tuple[pd.DataFrame, dict[int, str], pd.DataFrame]:
     """The weekly backtest: replay every finished gameweek from its stored
     snapshot against the live match log, add the naive baseline, store the
@@ -307,9 +454,15 @@ def run(
     boot = api.fetch_bootstrap()
     log = matchlog.load_match_log(boot, api.fetch_fixtures())
     finished = {int(e["id"]) for e in boot["events"] if e.get("finished")}
-    table, skipped = replay(snaps, log, variants, gws, finished)
+    table, skipped = replay(snaps, log, variants or {**VARIANTS, **V2_VARIANTS}, gws, finished)
     if table.empty:
         return table, skipped, pd.DataFrame()
-    table = add_naive_baseline(table)
+    table = add_form_baselines(add_naive_baseline(table), log)
     table.to_parquet(RESULTS_PATH)
-    return table, skipped, evaluate(table, n_boot=n_boot)
+    boots = {gw: snapshot_for(snaps, gw).boot for gw in sorted(table["gw"].unique())}
+    decisions = regret.regret_table(table, boots)
+    if not decisions.empty:
+        DECISIONS_PATH.parent.mkdir(parents=True, exist_ok=True)
+        decisions.to_parquet(DECISIONS_PATH)
+    ref = BENCHMARK_VARIANT if (table["variant"] == BENCHMARK_VARIANT).any() else "port"
+    return table, skipped, evaluate(table, reference_variant=ref, n_boot=n_boot, resample="gw")
