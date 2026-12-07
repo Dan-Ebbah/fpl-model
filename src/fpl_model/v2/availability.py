@@ -5,6 +5,10 @@
 - doubtful at c%: c in the first projected GW, (1+c)/2 in the second, then 1
 - injured/suspended at 0% with no date: 0, 0.25, 0.5, 0.75, then 1
 - left the club ("u"): 0
+
+`flagged_out` / `mark_unavailable` apply the same flags to *past* matches, so
+the minutes model can tell "missed it injured" from "dropped" (see
+`minutes.selection_history`).
 """
 
 from __future__ import annotations
@@ -33,6 +37,41 @@ def return_date(news: str | None, asof: pd.Timestamp) -> pd.Timestamp | None:
     if d < asof - pd.Timedelta(days=31):
         d = d.replace(year=asof.year + 1)
     return d
+
+
+OUT_CHANCE = 0.25  # flagged at or below this chance at a deadline = unavailable that gameweek
+
+
+def flagged_out(boots: dict[int, dict]) -> pd.DataFrame:
+    """(code, gameweek) pairs where the player was flagged out at that deadline.
+
+    `boots` maps gameweek -> the bootstrap taken before its deadline. Out means
+    injured / suspended / unavailable / left, or doubtful at <= OUT_CHANCE.
+    A gameweek with no stored bootstrap contributes nothing: those matches
+    count as available, which is how the model treated every match before.
+    """
+    rows = []
+    for gw, boot in boots.items():
+        for e in boot["elements"]:
+            c = e.get("chance_of_playing_next_round")
+            if e["status"] in ("i", "s", "n", "u") or (c is not None and c / 100 <= OUT_CHANCE):
+                rows.append((int(e["code"]), int(gw)))
+    return pd.DataFrame(rows, columns=["code", "gameweek"]).drop_duplicates()
+
+
+def mark_unavailable(hist: pd.DataFrame, out: pd.DataFrame | None) -> pd.DataFrame:
+    """`hist` with an `unavailable` column: flagged out at the deadline and did not play.
+
+    A flagged player who played anyway keeps his row as a real observation.
+    """
+    hist = hist.copy()
+    if out is None or out.empty:
+        hist["unavailable"] = False
+        return hist
+    key = pd.MultiIndex.from_frame(out[["code", "gameweek"]])
+    flagged = pd.MultiIndex.from_frame(hist[["code", "gameweek"]]).isin(key)
+    hist["unavailable"] = flagged & (hist["minutes"].values == 0)
+    return hist
 
 
 def availability(players: pd.DataFrame, fx: pd.DataFrame, first_gw: int, asof: pd.Timestamp) -> pd.Series:

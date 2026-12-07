@@ -13,7 +13,7 @@ import numpy as np
 import pandas as pd
 
 from .availability import availability
-from .minutes import MinutesModel
+from .minutes import MinutesModel, selection_history
 from .odds import blend, fit_blend
 from .params import DEFAULT_PARAMS, DEFAULT_RULES, ScoringRules, V2Params
 from .scoring import COMPONENTS, components
@@ -156,7 +156,8 @@ def project(
     etype = players["etype"] if players is not None and "etype" in players else None
     extra = players.index if players is not None else None
     P, m_sub = player_rates(hist, params, rules, etype=etype, extra_codes=extra)
-    P = P.join(MinutesModel.fit(hist).next_match(hist, P.index))
+    sel = selection_history(hist) if params.mask_unavailable else hist
+    P = P.join(MinutesModel.fit(sel).next_match(sel, P.index))
     if players is not None and "team" in players:
         P["tm"] = players["team"].reindex(P.index).fillna(P["tm"])
     P = P[P["tm"].notna()].copy()

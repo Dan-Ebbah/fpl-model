@@ -17,6 +17,7 @@ from .. import api
 from ..contract import Pipeline
 from ..sources import footballdata, season
 from .adapter import to_model_table, to_ppts
+from .availability import flagged_out, mark_unavailable
 from .params import DEFAULT_PARAMS, V2Params
 from .project import Projection, project
 from .team_model import team_form_table
@@ -43,6 +44,21 @@ def latest_snapshot() -> tuple[dict, list[dict], pd.Timestamp]:
     d = dirs[-1]
     fixtures = pd.read_parquet(d / "fixtures.parquet").drop(columns=["stats"], errors="ignore")
     return json.loads((d / "bootstrap.json").read_text()), fixtures.to_dict("records"), pd.Timestamp(d.name, tz="UTC")
+
+
+def deadline_boots(before_gw: int, snap_dir=None) -> dict[int, dict]:
+    """gameweek -> the last stored bootstrap taken before its deadline, for
+    gameweeks before `before_gw`. Feeds availability.flagged_out."""
+    out: dict[int, dict] = {}
+    root = snap_dir or api.SNAPSHOT_DIR
+    if not root.exists():
+        return out
+    for d in sorted(p for p in root.iterdir() if p.is_dir() and (p / "bootstrap.json").exists()):
+        boot = json.loads((d / "bootstrap.json").read_text())
+        nxt = next((int(e["id"]) for e in boot["events"] if e.get("is_next")), None)
+        if nxt is not None and nxt < before_gw:
+            out[nxt] = boot  # folders are date-sorted: the latest one before the deadline wins
+    return out
 
 
 def next_gameweek(boot: dict) -> int:
@@ -115,6 +131,12 @@ def load_inputs(refresh: bool = False, boot: dict | None = None, fixtures_raw: l
             notes.append(f"dataset stops at GW{have} but GW{finished} has finished: projections miss recent matches")
     hist = season.load_player_matches(label, boot)
     hist = hist[hist["gameweek"] < nxt]
+    boots = deadline_boots(nxt)
+    hist = mark_unavailable(hist, flagged_out(boots))
+    missing = sorted(set(hist["gameweek"].unique()) - set(boots))
+    if missing:
+        notes.append(f"no deadline snapshot for GW{', GW'.join(map(str, missing))}: "
+                     "matches missed injured in those weeks count as non-selection")
     market = market_lambdas(boot, fixtures_raw, label, refresh, notes) if use_odds else None
     return Inputs(boot, fixtures_raw, asof, label, nxt, hist, players_frame(boot), market, notes)
 

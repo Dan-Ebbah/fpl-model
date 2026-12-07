@@ -8,8 +8,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from fpl_model.v2.availability import availability, return_date
-from fpl_model.v2.minutes import MinutesModel, minute_feats
+from fpl_model.v2.availability import availability, flagged_out, mark_unavailable, return_date
+from fpl_model.v2.minutes import MinutesModel, minute_feats, selection_history
 from fpl_model.v2.params import V2Params
 from fpl_model.v2.project import project
 from fpl_model.v2.scoring import e_floor
@@ -139,3 +139,38 @@ def test_projection_uses_only_the_history_it_is_given(world):
     later.loc[later["gameweek"] >= 5, "expected_goals"] = 9.0
     b = project(later[later["gameweek"] < 5], up, world["players"], BARE, teams=list(range(1, 21)), asof=world["asof"])
     pd.testing.assert_series_equal(a.rows["xp"], b.rows["xp"])
+
+
+def _boot(players: list[tuple[int, str, int | None]], next_gw: int) -> dict:
+    return {"events": [{"id": next_gw, "is_next": True}],
+            "elements": [{"code": c, "status": s, "chance_of_playing_next_round": ch} for c, s, ch in players]}
+
+
+def test_flagged_out_reads_status_and_low_chance():
+    boots = {5: _boot([(1, "i", 0), (2, "d", 25), (3, "d", 75), (4, "a", None), (5, "s", 0)], 5)}
+    out = flagged_out(boots)
+    assert set(out["code"]) == {1, 2, 5}  # injured, 25% doubtful, suspended; 75% and fit stay in
+    assert set(out["gameweek"]) == {5}
+
+
+def test_mark_unavailable_keeps_a_flagged_player_who_played():
+    hist = pd.DataFrame({"code": [1, 1, 2], "gameweek": [4, 5, 5], "minutes": [0, 0, 90]})
+    out = pd.DataFrame({"code": [1, 2], "gameweek": [5, 5]})
+    got = mark_unavailable(hist, out)["unavailable"].tolist()
+    assert got == [False, True, False]  # GW4 not flagged; code 2 was flagged but played 90
+    assert not mark_unavailable(hist, None)["unavailable"].any()
+
+
+def test_injury_spell_does_not_read_as_being_dropped(world):
+    """A first-choice keeper out injured for GW4-6, fit again for GW7: masking the
+    spell keeps his P(start) near a regular starter's instead of a reserve's."""
+    h = world["hist"].copy()
+    spell = (h["code"] == 1001) & h["gameweek"].between(4, 6)
+    h.loc[spell, ["starts", "minutes"]] = 0
+    out = h.loc[spell, ["code", "gameweek"]]
+    marked = mark_unavailable(h, out)
+    codes = pd.Index([1001])
+    raw = MinutesModel.fit(h).next_match(h, codes).loc[1001, "p_start"]
+    sel = selection_history(marked)
+    masked = MinutesModel.fit(sel).next_match(sel, codes).loc[1001, "p_start"]
+    assert raw < 0.5 and masked > 0.7, (raw, masked)

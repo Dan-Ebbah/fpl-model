@@ -38,6 +38,7 @@ from .pipeline import base_model_from_bootstrap, build_pipeline
 from .rules import GAMEWEEKS
 from .sources import footballdata, season
 from .v2.adapter import player_meta
+from .v2.availability import flagged_out, mark_unavailable
 from .v2.engine import players_frame
 from .v2.params import V2Params
 from .v2.project import project
@@ -75,6 +76,7 @@ class V2Variant:
 V2_VARIANTS: dict[str, V2Variant] = {
     "v2": V2Variant(),
     "v2-noodds": V2Variant(V2Params(use_odds=False)),
+    "v2-nomask": V2Variant(V2Params(mask_unavailable=False)),
 }
 
 # a player counts as "relevant" to a gameweek if any variant projected at
@@ -161,9 +163,10 @@ class V2Context:
     pgw: pd.DataFrame
     fixtures: pd.DataFrame
     market: pd.DataFrame | None
+    out: pd.DataFrame | None = None  # (code, gameweek) flagged out at that deadline
 
     @classmethod
-    def load(cls, boot: dict) -> V2Context | None:
+    def load(cls, boot: dict, snapshots: list[Snapshot] | None = None) -> V2Context | None:
         label = season.season_label(boot)
         d = season.dataset_dir(label)
         if not (d / "player_gameweeks.parquet").exists():
@@ -177,14 +180,17 @@ class V2Context:
             market = footballdata.lambdas_by_fixture(footballdata.attach(odds, f, short_to_id))
         except Exception as e:  # noqa: BLE001 - without odds the odds variants run as the GLM alone
             print(f"(backtest: odds unavailable, {type(e).__name__}: {e})")
-        return cls(label, pgw, fx, market)
+        # each gameweek's flags come from its own pre-deadline snapshot, so a replay
+        # of GW n that reads flags for GW < n sees only what was public by then
+        boots = {s.next_gw: s.boot for s in (snapshots or []) if s.next_gw is not None}
+        return cls(label, pgw, fx, market, flagged_out(boots))
 
 
 def _score_v2(snap: Snapshot, gw: int, variant: V2Variant, ctx: V2Context, act: pd.DataFrame,
               live: pd.DataFrame) -> pd.DataFrame:
     """One v2 projection for `gw` from what was known at `snap`, joined to the actuals."""
     hist = season.load_player_matches(ctx.season, snap.boot, ctx.pgw, ctx.fixtures)
-    hist = hist[hist["gameweek"] < gw]
+    hist = mark_unavailable(hist[hist["gameweek"] < gw], ctx.out)
     fx = pd.DataFrame(snap.fixtures)
     fx = fx[fx["event"] == gw]
     proj = project(hist, fx, players_frame(snap.boot), variant.params,
@@ -215,7 +221,7 @@ def replay(
     scored); defaults to the newest snapshot's view.
     """
     variants = variants or VARIANTS
-    v2ctx = V2Context.load(snapshots[-1].boot) if any(isinstance(v, V2Variant) for v in variants.values()) else None
+    v2ctx = V2Context.load(snapshots[-1].boot, snapshots) if any(isinstance(v, V2Variant) for v in variants.values()) else None
     rounds = sorted({int(r) for r in log["round"].unique()})
     done = finished if finished is not None else (
         {int(e["id"]) for e in snapshots[-1].boot["events"] if e.get("finished")} if snapshots else set()
