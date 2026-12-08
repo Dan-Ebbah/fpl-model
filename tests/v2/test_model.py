@@ -9,6 +9,7 @@ import pandas as pd
 import pytest
 
 from fpl_model.v2.availability import availability, flagged_out, mark_unavailable, return_date
+from fpl_model.v2.engine import boots_by_gameweek, deadline_boots
 from fpl_model.v2.minutes import MinutesModel, minute_feats, selection_history
 from fpl_model.v2.params import V2Params
 from fpl_model.v2.project import project
@@ -174,3 +175,37 @@ def test_injury_spell_does_not_read_as_being_dropped(world):
     sel = selection_history(marked)
     masked = MinutesModel.fit(sel).next_match(sel, codes).loc[1001, "p_start"]
     assert raw < 0.5 and masked > 0.7, (raw, masked)
+
+
+def _season_boot(first_deadline: str, next_gw: int, injured: list[int]) -> dict:
+    events = [{"id": 1, "deadline_time": first_deadline, "is_next": next_gw == 1}]
+    events += [{"id": g, "is_next": g == next_gw} for g in range(2, 39)]
+    return {"events": events,
+            "elements": [{"code": c, "status": "i", "chance_of_playing_next_round": 0} for c in injured]}
+
+
+def test_deadline_boots_never_borrow_another_seasons_gameweek(tmp_path):
+    """Last season has a GW5 snapshot with code 1 injured; this season has GW4 but
+    no GW5. GW5 must come back missing, not filled from last season."""
+    import json
+
+    snaps = {
+        "2025-09-20": _season_boot("2025-08-15T17:30:00Z", 5, injured=[1]),   # 2025-26 GW5
+        "2026-09-12": _season_boot("2026-08-21T17:30:00Z", 4, injured=[2]),   # 2026-27 GW4
+        "2026-09-30": _season_boot("2026-08-21T17:30:00Z", 6, injured=[3]),   # 2026-27 GW6 (>= before_gw)
+    }
+    for day, boot in snaps.items():
+        (tmp_path / day).mkdir()
+        (tmp_path / day / "bootstrap.json").write_text(json.dumps(boot))
+
+    got = deadline_boots(6, "2026-27", snap_dir=tmp_path)
+    assert sorted(got) == [4]  # GW5 is missing, so load_inputs warns about it
+    hist = pd.DataFrame({"code": [1, 2], "gameweek": [5, 4], "minutes": [0, 0]})
+    marked = mark_unavailable(hist, flagged_out(got))
+    assert marked["unavailable"].tolist() == [False, True]  # last season's injury doesn't mask GW5
+
+
+def test_boots_by_gameweek_keeps_the_latest_snapshot_per_gameweek():
+    early = _season_boot("2026-08-21T17:30:00Z", 4, injured=[1])
+    late = _season_boot("2026-08-21T17:30:00Z", 4, injured=[2])
+    assert boots_by_gameweek([early, late], "2026-27")[4] is late

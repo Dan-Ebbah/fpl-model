@@ -9,6 +9,7 @@ refresh=False  offline: the newest stored snapshot, the stored dataset and
 from __future__ import annotations
 
 import json
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 import pandas as pd
@@ -46,19 +47,33 @@ def latest_snapshot() -> tuple[dict, list[dict], pd.Timestamp]:
     return json.loads((d / "bootstrap.json").read_text()), fixtures.to_dict("records"), pd.Timestamp(d.name, tz="UTC")
 
 
-def deadline_boots(before_gw: int, snap_dir=None) -> dict[int, dict]:
-    """gameweek -> the last stored bootstrap taken before its deadline, for
-    gameweeks before `before_gw`. Feeds availability.flagged_out."""
+def boots_by_gameweek(boots: Iterable[dict], season_label: str, before_gw: int | None = None) -> dict[int, dict]:
+    """gameweek -> the last bootstrap taken before its deadline, for one season.
+
+    `boots` oldest first. Bootstraps from other seasons are dropped before
+    choosing: flags are keyed by (code, gameweek) alone, so last season's GW5
+    must never stand in for a missing GW5 snapshot this season. Feeds
+    availability.flagged_out.
+    """
     out: dict[int, dict] = {}
+    for boot in boots:
+        nxt = next((int(e["id"]) for e in boot["events"] if e.get("is_next")), None)
+        if nxt is None or (before_gw is not None and nxt >= before_gw):
+            continue
+        if season.season_label(boot) != season_label:
+            continue
+        out[nxt] = boot  # oldest first: the latest one before the deadline wins
+    return out
+
+
+def deadline_boots(before_gw: int, season_label: str, snap_dir=None) -> dict[int, dict]:
+    """`boots_by_gameweek` over the stored snapshots."""
     root = snap_dir or api.SNAPSHOT_DIR
     if not root.exists():
-        return out
-    for d in sorted(p for p in root.iterdir() if p.is_dir() and (p / "bootstrap.json").exists()):
-        boot = json.loads((d / "bootstrap.json").read_text())
-        nxt = next((int(e["id"]) for e in boot["events"] if e.get("is_next")), None)
-        if nxt is not None and nxt < before_gw:
-            out[nxt] = boot  # folders are date-sorted: the latest one before the deadline wins
-    return out
+        return {}
+    dirs = sorted(p for p in root.iterdir() if p.is_dir() and (p / "bootstrap.json").exists())
+    return boots_by_gameweek((json.loads((d / "bootstrap.json").read_text()) for d in dirs),
+                             season_label, before_gw)
 
 
 def next_gameweek(boot: dict) -> int:
@@ -131,7 +146,7 @@ def load_inputs(refresh: bool = False, boot: dict | None = None, fixtures_raw: l
             notes.append(f"dataset stops at GW{have} but GW{finished} has finished: projections miss recent matches")
     hist = season.load_player_matches(label, boot)
     hist = hist[hist["gameweek"] < nxt]
-    boots = deadline_boots(nxt)
+    boots = deadline_boots(nxt, label)
     hist = mark_unavailable(hist, flagged_out(boots))
     missing = sorted(set(hist["gameweek"].unique()) - set(boots))
     if missing:

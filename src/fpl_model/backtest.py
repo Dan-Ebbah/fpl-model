@@ -39,7 +39,7 @@ from .rules import GAMEWEEKS
 from .sources import footballdata, season
 from .v2.adapter import player_meta
 from .v2.availability import flagged_out, mark_unavailable
-from .v2.engine import players_frame
+from .v2.engine import boots_by_gameweek, players_frame
 from .v2.params import V2Params
 from .v2.project import project
 
@@ -182,7 +182,7 @@ class V2Context:
             print(f"(backtest: odds unavailable, {type(e).__name__}: {e})")
         # each gameweek's flags come from its own pre-deadline snapshot, so a replay
         # of GW n that reads flags for GW < n sees only what was public by then
-        boots = {s.next_gw: s.boot for s in (snapshots or []) if s.next_gw is not None}
+        boots = boots_by_gameweek((s.boot for s in snapshots or []), label)
         return cls(label, pgw, fx, market, flagged_out(boots))
 
 
