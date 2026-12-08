@@ -15,6 +15,20 @@ import pandas as pd
 FEATS = ["f_s1", "f_s3", "f_s6", "f_m3", "f_sall", "f_n"]
 
 
+def selection_history(h: pd.DataFrame) -> pd.DataFrame:
+    """The rows that say something about selection: drops matches the player
+    missed while flagged out (`availability.mark_unavailable`).
+
+    Without this a player back from a month out has f_s3 = 0, reads as dropped,
+    and the training set learns "no recent starts -> no start" from injury
+    spells, which drags every mid-range P(start) down. Current flags are
+    applied separately, per fixture, by `availability.availability`.
+    """
+    if "unavailable" not in h:
+        return h
+    return h[~h["unavailable"].astype(bool)]
+
+
 def minute_feats(h: pd.DataFrame) -> pd.DataFrame:
     """Per row, from that player's earlier rows: last start, start rate over the
     last 3 / 6 / all matches, minutes share over the last 3, log match count.

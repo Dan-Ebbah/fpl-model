@@ -37,6 +37,9 @@ class V2Params:
     cal_from_gw: int = 4       # first GW whose matches feed the walk-forward fits
     use_odds: bool = True      # blend bookmaker λ where odds exist (weight fitted walk-forward)
     sub_minutes_default: float = 20.0
+    # drop matches missed while flagged out from the minutes model's features and training
+    # (needs hist["unavailable"], see availability.mark_unavailable)
+    mask_unavailable: bool = True
 
 
 DEFAULT_PARAMS = V2Params()
