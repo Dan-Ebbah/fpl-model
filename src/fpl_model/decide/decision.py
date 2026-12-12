@@ -15,8 +15,12 @@
 5. Captain: highest xP next gameweek; within `cap_band` of the top, the
    lower-owned candidate. Vice: the next highest.
 6. Keeper: the auto-sub formula decides which keeper starts.
-7. Chips (bench boost, triple captain): play only in the peak week of the
-   chip window, above an absolute floor.
+7. Chips (bench boost, triple captain, free hit): far from the half-season
+   deadline, play only in the peak week of the chip window, above an absolute
+   floor (free hit is never played this way: it is for blanks the projection
+   can't see). Close to the deadline, when the weeks left are at most the
+   chips left + `chip_slack`, the chips are scheduled jointly so none expires
+   unplayed; see `chips.py`.
 """
 
 from __future__ import annotations
@@ -29,10 +33,11 @@ import pandas as pd
 
 from ..optimizer import optimize_squad, select_pool
 from ..rules import HIT_COST, MAX_PER_CLUB, SQUAD_SHAPE
+from . import chips as chip_plan
 from .lineup import bench_order, best_xi
 from .simulate import Simulator, VarianceModel
 
-CHIP_NAMES = {"bboost": "Bench Boost", "3xc": "Triple Captain"}
+CHIP_NAMES = {"bboost": "Bench Boost", "3xc": "Triple Captain", "freehit": "Free Hit"}
 
 
 @dataclass(frozen=True)
@@ -46,9 +51,11 @@ class DecisionRules:
     top_per_pos: int = 45       # incoming candidates per position for the single-move search
     pair_from: int = 40         # pairs are built from this many best singles
     milp_k: tuple[int, ...] = (1, 2, 3)
-    chips: tuple[str, ...] = ("bboost", "3xc")
+    chips: tuple[str, ...] = ("bboost", "3xc", "freehit")
     bb_min: float = 15.0        # bench xP floor for bench boost
     tc_ratio: float = 1.10      # TC this week only if its captain xP beats every other week's by 10%
+    chip_slack: int = 2         # schedule chips jointly once weeks left <= chips left + this
+    chip_tie: float = 1.0       # chip schedules this close in total xP are a tie, broken by playing sooner
     sims: int = 10_000
     hit_cost: float = HIT_COST
 
@@ -89,6 +96,19 @@ def _legal(squad: list[int], players: pd.DataFrame) -> bool:
         return False
     shape = players.loc[squad, "POS"].value_counts().to_dict()
     return shape == dict(SQUAD_SHAPE) and players.loc[squad, "TEAM"].value_counts().max() <= MAX_PER_CLUB
+
+
+def _free_hit_gain(squad: list[int], sell: dict[int, float], bank: float, g: int, players: pd.DataFrame,
+                   xp: pd.DataFrame, pos: dict[int, str], rules: DecisionRules) -> float:
+    """XI+captain xP of the best one-week squad the budget buys, minus the current squad's, in `g`."""
+    budget = {c: sell.get(c, float(players.at[c, "price"])) for c in squad}
+    pool = select_pool(players, xp[g], keep=set(squad))
+    s = optimize_squad(pool, xp.loc[pool.index, [g]], current=budget, bank=bank, free_transfers=15,
+                       hit_cost=rules.hit_cost, max_transfers=None, ft_value=0.0, bench_weight=rules.bench_weight)
+    fh = list(s.squad.index)
+    _, _, fh_tot, _ = best_xi(fh, {c: float(xp.at[c, g]) for c in fh}, pos)
+    _, _, own_tot, _ = best_xi(squad, {c: float(xp.at[c, g]) for c in squad}, pos)
+    return max(0.0, fh_tot - own_tot)
 
 
 def decide(squad: list[int], sell: dict[int, float], bank: float, free_transfers: int, gw: int,
@@ -267,15 +287,40 @@ def decide(squad: list[int], sell: dict[int, float], bank: float, free_transfers
                           "bench xP (BB value)": btot, "XI+C xP": xtot})
     CHIP = pd.DataFrame(chip_rows).set_index("GW")
     chips = {}
-    if "bboost" in avail_chips:
-        peak = int(CHIP["bench xP (BB value)"].idxmax())
-        play = peak == gw and CHIP.at[gw, "bench xP (BB value)"] >= rules.bb_min
-        chips["bboost"] = "PLAY" if play else f"hold (peak GW{peak}, {CHIP['bench xP (BB value)'].max():.1f} xP)"
-    if "3xc" in avail_chips:
-        peak = int(CHIP["cap xP (TC value)"].idxmax())
-        others = CHIP["cap xP (TC value)"].drop(gw)
-        play = peak == gw and (others.empty or CHIP.at[gw, "cap xP (TC value)"] >= rules.tc_ratio * others.max())
-        chips["3xc"] = "PLAY" if play else f"hold (peak GW{peak}, {CHIP.loc[peak, 'captain']} {CHIP['cap xP (TC value)'].max():.1f} xP)"
+    if chip_plan.under_pressure(len(W), len(avail_chips), rules.chip_slack):
+        values = pd.DataFrame(index=CHIP.index)
+        if "bboost" in avail_chips:
+            values["bboost"] = CHIP["bench xP (BB value)"]
+        if "3xc" in avail_chips:
+            values["3xc"] = CHIP["cap xP (TC value)"]
+        if "freehit" in avail_chips:
+            CHIP["FH gain"] = [_free_hit_gain(new, sell, bank - spend, g, players, xp, pos, rules) for g in W]
+            values["freehit"] = CHIP["FH gain"]
+            if choice.outs:  # a free hit reverts this week's transfers, so it can't share a week with them
+                values.loc[gw, "freehit"] = float("-inf")
+        plan = chip_plan.schedule(values, rules.chip_tie)
+        for c, g in plan.items():
+            if g == gw:
+                chips[c] = f"PLAY ({values.at[g, c]:.1f} xP)"
+            elif g is None:
+                chips[c] = "unplayed (no week left for it)"
+            else:
+                chips[c] = f"hold (scheduled GW{g}, {values.at[g, c]:.1f} xP)"
+        last_week = W[-1]
+        notes.append(f"{len(avail_chips)} chips left and {len(W)} weeks until they expire after GW{last_week}: "
+                     "chips scheduled jointly, one per week, ties broken by playing sooner")
+    else:
+        if "bboost" in avail_chips:
+            peak = int(CHIP["bench xP (BB value)"].idxmax())
+            play = peak == gw and CHIP.at[gw, "bench xP (BB value)"] >= rules.bb_min
+            chips["bboost"] = "PLAY" if play else f"hold (peak GW{peak}, {CHIP['bench xP (BB value)'].max():.1f} xP)"
+        if "3xc" in avail_chips:
+            peak = int(CHIP["cap xP (TC value)"].idxmax())
+            others = CHIP["cap xP (TC value)"].drop(gw)
+            play = peak == gw and (others.empty or CHIP.at[gw, "cap xP (TC value)"] >= rules.tc_ratio * others.max())
+            chips["3xc"] = "PLAY" if play else f"hold (peak GW{peak}, {CHIP.loc[peak, 'captain']} {CHIP['cap xP (TC value)'].max():.1f} xP)"
+        if "freehit" in avail_chips:
+            chips["freehit"] = "hold (for a blank gameweek)"
 
     S1v = S1.head(15).assign(out_name=lambda d: d["out"].map(name), in_name=lambda d: d["in"].map(name),
                              in_team=lambda d: d["in"].map(players["TEAM"]), in_own=lambda d: d["in"].map(own))

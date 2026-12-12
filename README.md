@@ -24,7 +24,9 @@ walk-forward backtests:
   simulated against rolling (10k draws, common random numbers). A hit is taken
   only if it beats the best hit-free option in 70% of draws. Near-ties go to
   the lower-owned option or captain. Bench boost and triple captain are played
-  in their peak week.
+  in their peak week. Near the half-season deadline (weeks left ≤ chips left
+  + 2), the remaining chips, free hit included, are scheduled jointly with one
+  per week, so none expires unplayed. Near-ties go to the sooner week.
 
 Held out on GW10-12, over 5,319 archived elite squad-gameweeks, v2's line-up
 and captain calls left 12.2 points per squad-gameweek on the table against the
