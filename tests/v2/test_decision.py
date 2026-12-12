@@ -112,3 +112,56 @@ def test_squad_regret_on_a_hand_built_case():
     r = squad_regret(SQUAD, xp, pts, played, POS)
     assert r["cap_regret"] == pytest.approx(12.0 - 1.0)
     assert r["xi_regret"] >= r["cap_regret"] - 1e-9 and r["hindsight"] >= r["realised"]
+
+
+# --- chips near the half-season deadline
+
+from fpl_model.decide import chips as chip_plan  # noqa: E402
+
+
+def test_chip_pressure_only_when_weeks_run_short():
+    assert chip_plan.under_pressure(5, 3, slack=2)
+    assert not chip_plan.under_pressure(6, 3, slack=2)
+    assert not chip_plan.under_pressure(3, 0, slack=2)
+
+
+def test_schedule_gives_each_chip_its_own_week():
+    v = pd.DataFrame({"bboost": [10.0, 14.0, 10.0], "3xc": [5.0, 7.0, 5.0]}, index=[17, 18, 19])
+    plan = chip_plan.schedule(v, tie=0.0)
+    assert plan["bboost"] == 18 and plan["3xc"] == 17  # both peak in GW18; BB gains more there, TC goes earlier on the tie
+    assert len({g for g in plan.values()}) == 2
+
+
+def test_schedule_ties_break_toward_playing_sooner():
+    v = pd.DataFrame({"3xc": [5.6, 5.0, 5.0, 5.0, 5.7]}, index=[15, 16, 17, 18, 19])
+    assert chip_plan.schedule(v, tie=1.0)["3xc"] == 15
+    assert chip_plan.schedule(v, tie=0.0)["3xc"] == 19
+
+
+def test_schedule_drops_the_weakest_chip_when_weeks_run_out():
+    v = pd.DataFrame({"bboost": [12.0], "3xc": [6.0], "freehit": [3.0]}, index=[19])
+    plan = chip_plan.schedule(v, tie=1.0)
+    assert plan == {"bboost": 19, "3xc": None, "freehit": None}
+
+
+def test_decide_schedules_every_chip_before_they_expire():
+    players, xp = _market()
+    xp = xp[[15, 16, 17, 18, 19]]
+    xp.loc[15, 16] = 9.0                       # owned FWD 15 has a big GW16 (TC there)
+    sell = {c: 5.0 for c in SQUAD}
+    d = decide(SQUAD, sell, 0.5, 1, 15, players, xp, VarianceModel(),
+               chips_available=["bboost", "3xc", "freehit"], rules=DecisionRules(sims=500), seed=2)
+    assert set(d.chips) == {"bboost", "3xc", "freehit"}
+    assert d.chips["3xc"].startswith("hold (scheduled GW16")
+    assert not any(v.startswith("unplayed") for v in d.chips.values())
+    assert sum(v.startswith("PLAY") for v in d.chips.values()) <= 1      # one chip per gameweek
+    assert not d.chips["freehit"].startswith("PLAY")                     # this week has transfers
+    assert "FH gain" in d.chip_table
+
+
+def test_decide_far_from_the_deadline_keeps_the_peak_rule():
+    players, xp = _market()
+    d = decide(SQUAD, {c: 5.0 for c in SQUAD}, 0.5, 1, 7, players, xp, VarianceModel(),
+               chips_available=["bboost", "3xc", "freehit"], rules=DecisionRules(sims=500), seed=2)
+    assert d.chips["freehit"] == "hold (for a blank gameweek)"
+    assert "FH gain" not in d.chip_table
